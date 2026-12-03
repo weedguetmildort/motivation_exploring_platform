@@ -36,6 +36,7 @@ def _to_admin_public(doc: dict) -> QuestionAdminPublic:
         difficulty=doc.get("difficulty"),
         difficulty_source=doc.get("difficulty_source"),
         difficulty_checked=doc.get("difficulty_checked", False),
+        wrong_explanations=doc.get("wrong_explanations") or [],
     )
 
 
@@ -211,6 +212,13 @@ def update_question(col, question_id: str, data: QuestionUpdate) -> QuestionAdmi
         update_doc["difficulty"] = None
         update_doc["difficulty_source"] = None
         update_doc["difficulty_checked"] = False
+
+    # Approved wrong-answer explanations were written for the old wording.
+    from .wrong_explanations import entries_after_question_edit
+    kept = entries_after_question_edit(existing, update_doc)
+    if kept is not None:
+        update_doc["wrong_explanations"] = kept
+        update_doc["wrong_explanations_version"] = existing.get("wrong_explanations_version", 0) + 1
 
     res = col.find_one_and_update(
         {"_id": oid},

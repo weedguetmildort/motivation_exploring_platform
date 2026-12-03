@@ -8,6 +8,7 @@ from ..schemas.question import (
     QuestionUpdate,
     SetAssign,
     DifficultyOverride,
+    WrongExplanationReview,
 )
 from ..schemas.user import UserPublic
 from .auth import get_current_user
@@ -23,6 +24,7 @@ from ..services.questions import (
     override_difficulty,
 )
 from ..services.question_difficulty import run_difficulty_judging
+from ..services.wrong_explanations import drafting_status, review_explanation, start_drafting
 
 router = APIRouter(prefix="/questions", tags=["questions"])
 
@@ -52,6 +54,22 @@ def judge_difficulty_endpoint(request: Request):
     """Run the AI difficulty pass over all unjudged questions right now,
     using the shared UF LiteLLM gateway client."""
     return run_difficulty_judging(request.app.state.db, get_sync_llm_client())
+
+@router.post("/wrong-explanations/draft", dependencies=[Depends(require_admin)])
+def draft_wrong_explanations_endpoint(request: Request):
+    """Start drafting each question's next wrong-answer explanation in the background."""
+    return start_drafting(request.app.state.db, get_sync_llm_client)
+
+@router.get("/wrong-explanations/status", dependencies=[Depends(require_admin)])
+def wrong_explanations_status_endpoint():
+    return drafting_status()
+
+@router.patch("/{question_id}/wrong-explanations/{choice_id}", response_model=QuestionAdminPublic)
+def review_wrong_explanation_endpoint(question_id: str, choice_id: str, data: WrongExplanationReview,
+                                      request: Request, user: UserPublic = Depends(require_admin)):
+    """Approve, edit or reject one stored wrong-answer explanation."""
+    col = get_questions_collection(request.app.state.db)
+    return review_explanation(col, question_id, choice_id, data, reviewer=user.email)
 
 @router.put("/{question_id}", response_model=QuestionAdminPublic, dependencies=[Depends(require_admin)])
 def update_question_endpoint(question_id: str, data: QuestionUpdate, request: Request):

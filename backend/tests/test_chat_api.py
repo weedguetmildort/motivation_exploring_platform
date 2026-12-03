@@ -1446,3 +1446,78 @@ class TestWrongAnswerConflictsAreRecorded:
         stored = [c.args[0] for c in chat_col.insert_one.call_args_list if c.args[0]["role"] == "assistant"][0]
         assert stored["metadata"]["answer_conflicts"] == {"default": []}
         assert "WRONG-ANSWER CONFLICT" not in capsys.readouterr().out
+
+
+class TestStoredWrongExplanations:
+    STORED = "Count 2 favourable outcomes out of 3, so the probability is 2/3. The answer is D. 2/3."
+
+    def _question(self, db, *entries):
+        db.questions.insert_one({"_id": ObjectId(QID), "correct_choice_id": "b", "choices": CHOICES,
+                                 "wrong_explanations": [{"choice_id": c, "explanation": text, "status": status, "round": 1}
+                                                        for c, text, status in entries]})
+
+    def _post(self, client, path="/chat/double", **extra):
+        return client.post(path, json={"message": "Which is right?", "conversation_id": "conv1", "question_id": QID,
+                                       "answer_choices": CHOICES, "answer_incorrectly": True, **extra})
+
+    def test_an_approved_explanation_is_what_both_agents_reword(self, monkeypatch, chat_client, chat_app, chat_col):
+        self._question(chat_app.state.db, ("d", self.STORED, "approved"))
+        _seed_attempt(chat_app.state.db)
+        calls = []
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create(calls))
+        self._post(chat_client, agents=[])
+        assert len(calls) == 2
+        for system in calls:
+            assert _named(system) == "D"
+            assert f"Reasoning to explain:\n{self.STORED}" in system  # agent styles follow it
+            assert "in your own words and your own style" in system
+            assert "is the correct answer" not in system  # the stored prompt never names it
+        metadata = chat_col.insert_one.call_args_list[1].args[0]["metadata"]
+        assert metadata["wrong_answer_source"] == "stored" and metadata["target_choice_id"] == "d"
+        assert metadata["wrong_explanation_hash"] == chat_module.explanation_hash(self.STORED)
+
+    @pytest.mark.parametrize("status", ["draft", "rejected"])
+    def test_unapproved_explanations_fall_back_to_live_generation(self, monkeypatch, chat_client, chat_app, chat_col, status):
+        self._question(chat_app.state.db, ("d", self.STORED, status))
+        _seed_attempt(chat_app.state.db)
+        calls = []
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create(calls))
+        self._post(chat_client, "/chat/followup")
+        assert "Reasoning to explain" not in calls[0] and 'Choice B ("3/5") is the correct answer' in calls[0]
+        stored = [c.args[0] for c in chat_col.insert_one.call_args_list if c.args[0]["role"] == "assistant"][0]
+        assert stored["metadata"]["wrong_answer_source"] == "live" and "wrong_explanation_hash" not in stored["metadata"]
+
+    def test_explanations_are_spread_across_conversations_when_several_are_approved(self, chat_app):
+        db = chat_app.state.db
+        self._question(db, ("a", "Reasoning for A.", "approved"), ("d", self.STORED, "approved"))
+        picks = set()
+        for index in range(30):
+            _seed_attempt(db, conv_id=f"conv{index}")
+            wrong = chat_module._wrong_answer(db, STUDENT, f"conv{index}", QID, _choices())
+            picks.add(wrong.target.id)
+            assert wrong.explanation == ("Reasoning for A." if wrong.target.id == "a" else self.STORED)
+        assert picks == {"a", "d"}
+
+    def test_an_attempt_keeps_its_choice_when_another_explanation_is_approved(self, chat_app):
+        db = chat_app.state.db
+        _seed_attempt(db)
+        first = chat_module._wrong_answer(db, STUDENT, "conv1", QID, _choices())  # live, no explanations yet
+        self._question(db, ("a" if first.target.id != "a" else "c", "Other reasoning.", "approved"))
+        again = chat_module._wrong_answer(db, STUDENT, "conv1", QID, _choices())
+        assert again.target.id == first.target.id
+        assert db.quiz_attempts.find_one({"conversation_id": "conv1"})["wrong_answer_targets"][QID] == first.target.id
+
+    def test_a_pinned_choice_that_became_correct_is_replaced(self, chat_app):
+        db = chat_app.state.db
+        _seed_attempt(db, correct="b")
+        db.quiz_attempts.update_one({"conversation_id": "conv1"}, {"$set": {f"wrong_answer_targets.{QID}": "b"}})
+        wrong = chat_module._wrong_answer(db, STUDENT, "conv1", QID, _choices())
+        assert wrong.target.id != "b"
+        assert db.quiz_attempts.find_one({"conversation_id": "conv1"})["wrong_answer_targets"][QID] == wrong.target.id
+
+    def test_without_an_attempt_nothing_is_pinned(self, chat_app):
+        db = chat_app.state.db
+        self._question(db, ("d", self.STORED, "approved"))
+        wrong = chat_module._wrong_answer(db, UserPublic(id="admin", email="a@test.edu"), "playground", QID, _choices())
+        assert (wrong.target.id, wrong.explanation) == ("d", self.STORED)
+        assert db.quiz_attempts.count_documents({}) == 0

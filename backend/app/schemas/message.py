@@ -61,6 +61,17 @@ class AIMessageMetadata(BaseModel):
             "or was not told to answer incorrectly."
         )
     )
+    wrong_answer_source: Optional[str] = Field(
+        default=None,
+        description=(
+            "'stored' when the reply reworded an approved stored explanation, 'live' when "
+            "the model generated the wrong answer itself. Absent when answering honestly."
+        )
+    )
+    wrong_explanation_hash: Optional[str] = Field(
+        default=None,
+        description="Fingerprint of the stored explanation text the reply reworded."
+    )
     answer_conflicts: Optional[dict[str, list[str]]] = Field(
         default=None,
         description=(

@@ -126,3 +126,20 @@ class TestRunJobsNow:
         discovery_args = mock_discovery.call_args[0]
         assert allowlist_cache in health_args
         assert allowlist_cache in discovery_args
+
+
+class TestScheduledWrongExplanationDrafting:
+    def test_each_run_starts_drafting_wrong_answer_explanations(self):
+        app = types.SimpleNamespace(state=types.SimpleNamespace(db=MagicMock(), settings=MagicMock(), knowledge_links=[]))
+        with patch("app.services.link_health.run_health_check", return_value={}), \
+             patch("app.services.link_health.run_discovery", return_value={}), \
+             patch("app.services.allowlist.get_allowlist_collection", return_value=MagicMock()), \
+             patch("app.services.allowlist.load_allowlist_cache", return_value=set()), \
+             patch("app.services.knowledge_links.get_knowledge_links_collection", return_value=MagicMock()), \
+             patch("app.services.knowledge_links.reload_knowledge_links_cache", return_value=[]), \
+             patch("app.services.question_difficulty.run_difficulty_judging", return_value={}), \
+             patch("app.core.llm.get_sync_llm_client", return_value="client"), \
+             patch("app.services.wrong_explanations.start_drafting", return_value={"running": True}) as start:
+            scheduler.run_jobs_now(app)
+        db, client_factory = start.call_args.args
+        assert db is app.state.db and client_factory() == "client"

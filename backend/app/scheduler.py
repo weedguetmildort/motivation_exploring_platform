@@ -36,6 +36,11 @@ def run_jobs_now(app) -> None:
     summary_difficulty = run_difficulty_judging(db, openai_client)
     print(f"[scheduler] difficulty_judging: {summary_difficulty}")
 
+    # Draft the next wrong-answer explanation for each question (in its own
+    # thread, and not if an admin-started run is already going).
+    from .services.wrong_explanations import start_drafting
+    print(f"[scheduler] wrong_explanations: {start_drafting(db, lambda: openai_client)}")
+
     # Reload chatbot cache to reflect any status changes
     links_col = get_knowledge_links_collection(db)
     app.state.knowledge_links = reload_knowledge_links_cache(links_col)

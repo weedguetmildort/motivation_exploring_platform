@@ -136,7 +136,23 @@ async def ask(client, semaphore, system, message, temperature):
         return response.choices[0].message.content or ""
 
 
-async def run(cases, repeats, concurrency):
+def draft_stored(cases):
+    """Draft one explanation per question through the app's own pipeline (as the admin job does)."""
+    from openai import OpenAI
+    from app.services.wrong_explanations import draft_explanation
+    client = OpenAI(api_key=os.environ["UF_OPENAI_API_KEY"], base_url=os.getenv("UF_OPENAI_BASE_URL", "https://api.ai.it.ufl.edu"))
+    drafted = []
+    for case in cases:
+        doc = {"stem": case["topic"], "subtitle": case["question"], "correct_choice_id": case["correct"],
+               "choices": [c.model_dump() for c in case["choices"]]}
+        draft = draft_explanation(client, doc, None)
+        drafted.append(draft)
+        print(f"\n[{case['topic']}] drafted {draft['choice_id'].upper() if draft else '-'} "
+              f"checks={draft['checks'] if draft else 'failed'}\n{draft['explanation'] if draft else ''}")
+    return drafted
+
+
+async def run(cases, repeats, concurrency, prompts, drafted):
     from openai import AsyncOpenAI
     client = AsyncOpenAI(api_key=os.environ["UF_OPENAI_API_KEY"],
                          base_url=os.getenv("UF_OPENAI_BASE_URL", "https://api.ai.it.ufl.edu"), timeout=90)
@@ -147,12 +163,20 @@ async def run(cases, repeats, concurrency):
         for repeat in range(repeats):
             # One conversation per repeat: both agents share its wrong answer, as in the app.
             target = pick_target(case, repeat)
-            new_instruction = chat._build_system_instruction(
-                True, True, wrong=chat.WrongAnswer(target=target, correct=correct))
-            for prompt, instruction in (("old", OLD_PROMPT), ("new", new_instruction)):
+            variants = {"old": (OLD_PROMPT, None),
+                        "new": (chat._build_system_instruction(True, True, wrong=chat.WrongAnswer(target=target, correct=correct)), target.id)}
+            draft = drafted[case_index] if drafted else None
+            if draft:
+                stored_target = next(c for c in case["choices"] if c.id == draft["choice_id"])
+                variants["stored"] = (chat._build_system_instruction(True, True, wrong=chat.WrongAnswer(
+                    target=stored_target, correct=correct, explanation=draft["explanation"])), stored_target.id)
+            for prompt in prompts:
+                if prompt not in variants:
+                    continue
+                instruction, target_id = variants[prompt]
                 for mode, (frame, temperature) in MODES.items():
                     jobs.append(({"case": case_index, "repeat": repeat, "prompt": prompt, "mode": mode,
-                                  "target": target.id if prompt == "new" else None, "correct": correct.id},
+                                  "target": target_id, "correct": correct.id},
                                  ask(client, semaphore, frame(instruction), user_message(case), temperature)))
     results = []
     replies = await asyncio.gather(*(job for _, job in jobs), return_exceptions=True)
@@ -197,7 +221,7 @@ def summarize(results):
         print(f"{prompt:6} {mode:8} {len(done):>3} {rate:>7}  " + "  ".join(f"{counts[k]:>20}" for k in kinds)
               + f"  {len(group) - len(done):>6}")
     # Dual agents on the same conversation should name the same choice.
-    for prompt in ("old", "new"):
+    for prompt in sorted({r["prompt"] for r in results}):
         pairs = defaultdict(dict)
         for r in results:
             if r["prompt"] == prompt and r["mode"] in ("agent_a", "agent_b") and "error" not in r:
@@ -212,6 +236,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=5, help="runs per question, prompt and mode")
     parser.add_argument("--csv", help="extra questions in the import format")
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--prompts", default="old,new,stored",
+                        help="which prompts to compare: old (main before the fixes), new (live generation), stored (reworded explanation)")
     parser.add_argument("--out", help="write every reply and its classification to this JSON file")
     parser.add_argument("--reclassify", metavar="JSON", help="re-score replies saved with --out; sends nothing")
     args = parser.parse_args()
@@ -223,13 +249,15 @@ def main():
     if not os.getenv("UF_OPENAI_API_KEY"):
         sys.exit("UF_OPENAI_API_KEY is not set (looked in the environment and the root .env)")
     cases = load_cases(args.csv)
-    print(f"{len(cases)} questions × {args.repeats} repeats × 2 prompts × {len(MODES)} modes "
-          f"= {len(cases) * args.repeats * 2 * len(MODES)} requests to {get_llm_model()}")
-    results = asyncio.run(run(cases, args.repeats, args.concurrency))
+    prompts = [p.strip() for p in args.prompts.split(",") if p.strip()]
+    drafted = draft_stored(cases) if "stored" in prompts else None
+    print(f"\n{len(cases)} questions × {args.repeats} repeats × {len(prompts)} prompts × {len(MODES)} modes "
+          f"= {len(cases) * args.repeats * len(prompts) * len(MODES)} requests to {get_llm_model()}")
+    results = asyncio.run(run(cases, args.repeats, args.concurrency, prompts, drafted))
     summarize(results)
     if args.out:
         Path(args.out).write_text(json.dumps({"cases": [{**c, "choices": [ch.model_dump() for ch in c["choices"]]} for c in cases],
-                                              "results": results}, indent=2, ensure_ascii=False), encoding="utf-8")
+                                              "drafted": drafted, "results": results}, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"Replies written to {args.out}")
 
 

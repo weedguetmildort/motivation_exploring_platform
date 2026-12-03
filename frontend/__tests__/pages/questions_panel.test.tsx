@@ -520,6 +520,36 @@ describe("QuestionPanelPage", () => {
     expect(Array.from((select as HTMLSelectElement).options).map(option => option.textContent)).toEqual(["Unassigned", "A", "B", "C", "D"]);
   });
 
+  it("shows each question's wrong-answer explanations and a review queue", async () => {
+    mockGetMe.mockResolvedValue({ user: adminUser });
+    const draft = (choice_id: string, round: number) => ({
+      choice_id, explanation: `Reasoning ${choice_id}`, status: "draft", round, checks: [], source: "ai", rejections: [] });
+    const approvedQ = { ...question1, id: "q1", stem: "Approved one", wrong_explanations: [
+      { ...draft("c", 1), status: "approved" }] };
+    const secondRound = { ...question1, id: "q2", stem: "Second round", wrong_explanations: [
+      { ...draft("c", 1), status: "approved" }, draft("d", 2)] };
+    const firstRound = { ...question1, id: "q3", stem: "First round", wrong_explanations: [draft("a", 1)] };
+    mockApiFetch.mockImplementation((url: string) => Promise.resolve(
+      url === "/api/questions/wrong-explanations/status" ? { running: false } : [approvedQ, secondRound, firstRound]));
+
+    render(<QuestionPanelPage />);
+    expect(await screen.findByText("Approved 2")).toBeInTheDocument();
+    expect(screen.getByLabelText("Wrong-answer explanations for Approved one")).toHaveTextContent("Reasoning c");
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /Show only questions awaiting review/ }));
+    const shown = screen.getAllByLabelText(/^Wrong-answer explanations for /).map((el) => el.getAttribute("aria-label"));
+    expect(shown).toEqual(["Wrong-answer explanations for First round", "Wrong-answer explanations for Second round"]);
+  });
+
+  it("says when nothing awaits review", async () => {
+    mockGetMe.mockResolvedValue({ user: adminUser });
+    mockApiFetch.mockImplementation((url: string) => Promise.resolve(
+      url === "/api/questions/wrong-explanations/status" ? { running: false } : [question1]));
+    render(<QuestionPanelPage />);
+    fireEvent.click(await screen.findByRole("checkbox", { name: /Show only questions awaiting review/ }));
+    expect(screen.getByText("No explanations are awaiting review.")).toBeInTheDocument();
+  });
+
   it("reloads the whole list after a CSV import", async () => {
     mockGetMe.mockResolvedValue({ user: adminUser });
     let gets = 0;
@@ -530,6 +560,7 @@ describe("QuestionPanelPage", () => {
         const dryRun = JSON.parse(init.body).dry_run;
         return Promise.resolve({ ...report, dry_run: dryRun, imported: dryRun ? 0 : 1 });
       }
+      if (url === "/api/questions/wrong-explanations/status") return Promise.resolve({ running: false });
       gets += 1;
       return Promise.resolve(gets === 1 ? [] : [{ ...question1, id: "q7", stem: "Imported topic", set: "c" }]);
     });

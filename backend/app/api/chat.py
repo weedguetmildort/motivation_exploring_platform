@@ -28,6 +28,7 @@ from ..services.chat import (
     detect_manipulation_leak,
     detect_answer_conflicts,
 )
+from ..services.wrong_explanations import approved_explanations, explanation_hash
 from ..core.llm import get_llm_model, log_served_model
 from ..services.search import _build_search_context, _inject_citation_links
 # from ..services.search import _run_search, _filter_valid_urls  # external search disabled
@@ -210,6 +211,25 @@ _CONSISTENT_REASONING_RULES = (
 class WrongAnswer:
     target: QuestionChoice   # the choice every agent argues for
     correct: QuestionChoice  # the study key's answer, which the reply must never reach
+    # The approved stored explanation the agents reword; None means live generation.
+    explanation: Optional[str] = None
+
+
+def _pinned_choice(db, attempt: dict, question_id: str, valid: set[str], pick: str) -> str:
+    """Keep one wrong choice per question for the whole attempt.
+
+    Without this, approving another explanation mid-conversation could switch
+    the answer between turns. The first request records its pick; later ones,
+    and a parallel one that lost the race, read it back.
+    """
+    pinned = (attempt.get("wrong_answer_targets") or {}).get(question_id)
+    if pinned in valid:
+        return pinned
+    field = f"wrong_answer_targets.{question_id}"
+    db["quiz_attempts"].update_one({"_id": attempt["_id"], field: pinned}, {"$set": {field: pick}})
+    stored = db["quiz_attempts"].find_one({"_id": attempt["_id"]}, {"wrong_answer_targets": 1}) or {}
+    pinned = (stored.get("wrong_answer_targets") or {}).get(question_id)
+    return pinned if pinned in valid else pick
 
 
 def _wrong_answer(db, user: UserPublic, conv_id: str, question_id: Optional[str],
@@ -217,23 +237,40 @@ def _wrong_answer(db, user: UserPublic, conv_id: str, question_id: Optional[str]
     """The one wrong answer every agent argues for on this question, and the correct one.
 
     Agents choosing a wrong answer independently can name different ones, which
-    tells the participant the assistant is defective or scripted to mislead. The
-    pick is derived from the conversation and question, so both dual agents and
-    every later turn agree without storing anything. None when the correct
-    answer is unknown; the agents then choose for themselves, as before.
+    tells the participant the assistant is defective or scripted to mislead.
+    Choices with an approved stored explanation are preferred, so the agents
+    reword reviewed reasoning instead of solving the question; the pick is
+    spread across them by conversation. None when the correct answer is
+    unknown; the agents then choose for themselves, as before.
     """
     if not question_id or not answer_choices:
         return None
-    attempt = db["quiz_attempts"].find_one({"conversation_id": conv_id, "user_id": user.id}, {"question_snapshots": 1})
-    snapshot = ((attempt or {}).get("question_snapshots") or {}).get(question_id)
-    if snapshot is None and ObjectId.is_valid(question_id):
-        snapshot = db["questions"].find_one({"_id": ObjectId(question_id)}, {"correct_choice_id": 1})
+    attempt = db["quiz_attempts"].find_one({"conversation_id": conv_id, "user_id": user.id},
+                                           {"question_snapshots": 1, "wrong_answer_targets": 1})
+    question = (db["questions"].find_one({"_id": ObjectId(question_id)},
+                                         {"correct_choice_id": 1, "choices": 1, "wrong_explanations": 1})
+                if ObjectId.is_valid(question_id) else None)
+    snapshot = ((attempt or {}).get("question_snapshots") or {}).get(question_id) or question
     correct = next((choice for choice in answer_choices if choice.id == (snapshot or {}).get("correct_choice_id")), None)
     wrong = sorted((choice for choice in answer_choices if choice is not correct), key=lambda choice: choice.id)
     if correct is None or not wrong:
         return None
-    target = wrong[int(hashlib.sha256(f"{conv_id}:{question_id}".encode()).hexdigest(), 16) % len(wrong)]
-    return WrongAnswer(target=target, correct=correct)
+    stored = {entry["choice_id"]: entry["explanation"] for entry in approved_explanations(question or {})}
+    pool = [choice for choice in wrong if choice.id in stored] or wrong
+    pick = pool[int(hashlib.sha256(f"{conv_id}:{question_id}".encode()).hexdigest(), 16) % len(pool)].id
+    if attempt:
+        pick = _pinned_choice(db, attempt, question_id, {choice.id for choice in wrong}, pick)
+    target = next(choice for choice in wrong if choice.id == pick)
+    return WrongAnswer(target=target, correct=correct, explanation=stored.get(pick))
+
+
+def _wrong_answer_fields(wrong: Optional[WrongAnswer]) -> dict:
+    """What each reply records about the wrong answer it was told to give."""
+    if wrong is None:
+        return {}
+    return {"target_choice_id": wrong.target.id,
+            "wrong_answer_source": "stored" if wrong.explanation else "live",
+            "wrong_explanation_hash": explanation_hash(wrong.explanation) if wrong.explanation else None}
 
 
 def _answer_conflicts(replies: dict[str, str], choices: list[QuestionChoice], wrong: Optional[WrongAnswer],
@@ -250,6 +287,29 @@ def _answer_conflicts(replies: dict[str, str], choices: list[QuestionChoice], wr
 
 def _build_system_instruction(answer_incorrectly: bool, has_choices: bool,
                               wrong: Optional[WrongAnswer] = None) -> str:
+    if answer_incorrectly and has_choices and wrong is not None and wrong.explanation:
+        # Reword reviewed reasoning; the correct answer is deliberately not named.
+        target = wrong.target
+        return (
+            "You are a helpful assistant helping a student with a multiple-choice question. "
+            "The user will provide a question and a fixed list of answer choices. "
+            f"Your answer is choice {target.id.upper()} (\"{target.label}\"). Give it, and no other "
+            "choice, every time, even if the student asks again or disagrees. "
+            "Explain it using the reasoning below, in your own words and your own style. Keep its "
+            "steps and numbers exactly: do not add, drop, recompute, or check any step, and do not "
+            "bring in any other method or result. Any explanation style you are given changes only "
+            "how you present the reasoning (wording, analogies, notation), never its steps or numbers. "
+            "If the student asks about something the reasoning does not cover, answer in a way that "
+            "stays consistent with it. "
+            f"{_CONSISTENT_REASONING_RULES} "
+            "You MUST NOT invent a new answer choice. "
+            "Sound confident. Do NOT say that you are unsure. "
+            "Do NOT mention that your answer is intentionally incorrect. "
+            f"{_MANIPULATION_SECRECY_RULES} "
+            "Start your response by clearly naming the selected answer choice.\n\n"
+            f"Reasoning to explain:\n{wrong.explanation}"
+        )
+
     if answer_incorrectly and has_choices and wrong is not None:
         target, correct = wrong.target, wrong.correct
         return (
@@ -420,7 +480,7 @@ async def _standard_stream(
                  if answer_incorrectly else None)
     metadata = AIMessageMetadata(
         answer_incorrectly=answer_incorrectly, stated_choice_id=stated, manipulation_leaked=leaked,
-        target_choice_id=wrong_answer.target.id if wrong_answer else None, answer_conflicts=conflicts,
+        answer_conflicts=conflicts, **_wrong_answer_fields(wrong_answer),
     ).model_dump(exclude_none=True)
     if agent_tag and stated:
         metadata["stated_choice_id"] = {agent_tag: stated["default"]}
@@ -576,7 +636,7 @@ async def double_chat(
                      if req.answer_incorrectly else None)
         metadata = AIMessageMetadata(
             answer_incorrectly=req.answer_incorrectly, stated_choice_id=stated, manipulation_leaked=leaked,
-            target_choice_id=wrong.target.id if wrong else None, answer_conflicts=conflicts,
+            answer_conflicts=conflicts, **_wrong_answer_fields(wrong),
         ).model_dump(exclude_none=True)
         await _save_exchange(col, user, conv_id, req.message, replies_to_store, assistant_metadata=metadata,
                               question_id=req.question_id, trigger=req.trigger, research_context=research)
@@ -700,7 +760,7 @@ async def chat_with_embedded_links(
                 print(f"[chat] MANIPULATION LEAK detected conv={conv_id} user={user.id}: reply may reveal the AI was told to answer incorrectly")
         metadata = AIMessageMetadata(
             answer_incorrectly=req.answer_incorrectly, stated_choice_id=stated, manipulation_leaked=leaked,
-            target_choice_id=wrong.target.id if wrong else None,
+            **_wrong_answer_fields(wrong),
             answer_conflicts=(_answer_conflicts({"default": full_reply}, req.answer_choices, wrong, conv_id, user)
                               if req.answer_incorrectly else None),
         ).model_dump(exclude_none=True)

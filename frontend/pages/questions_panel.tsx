@@ -3,6 +3,9 @@ import { useRouter } from "next/router";
 import { getMe, logout, type User } from "../lib/auth";
 import { apiFetch } from "../lib/fetcher";
 import QuestionImport from "../components/QuestionImport";
+import WrongExplanations from "../components/WrongExplanations";
+import WrongExplanationsToolbar from "../components/WrongExplanationsToolbar";
+import { reviewQueue, type WrongExplanation } from "../lib/wrongExplanations";
 
 export default function QuestionPanelPage() {
   type ChoiceInput = { id: string; label: string };
@@ -20,6 +23,7 @@ export default function QuestionPanelPage() {
     difficulty?: Difficulty | null;
     difficulty_source?: "ai" | "manual" | null;
     difficulty_checked?: boolean;
+    wrong_explanations?: WrongExplanation[];
   };
 
   const SETS: SetId[] = ["a", "b", "c", "d"];
@@ -64,6 +68,8 @@ export default function QuestionPanelPage() {
 
   const [judging, setJudging] = useState(false);
   const [judgeMessage, setJudgeMessage] = useState<string | null>(null);
+  // Show only questions with a wrong-answer explanation to review, in review order.
+  const [reviewOnly, setReviewOnly] = useState(false);
 
   function beginEdit(q: Question) {
     setEditingId(q.id);
@@ -487,6 +493,19 @@ export default function QuestionPanelPage() {
             <p className="mb-3 text-sm text-gray-700 text-left" role="status">{judgeMessage}</p>
           )}
 
+          {questions.length > 0 && (
+            <WrongExplanationsToolbar
+              questions={questions}
+              reviewOnly={reviewOnly}
+              onReviewOnlyChange={setReviewOnly}
+              onDrafted={reloadQuestions}
+            />
+          )}
+
+          {reviewOnly && questions.length > 0 && reviewQueue(questions).length === 0 && (
+            <p className="text-sm text-gray-500 text-center">No explanations are awaiting review.</p>
+          )}
+
           {loadingQuestions && (
             <p className="text-sm text-gray-500 text-center">
               Loading questions…
@@ -507,7 +526,7 @@ export default function QuestionPanelPage() {
 
           {!loadingQuestions && questions.length > 0 && (
             <div className="mt-4 space-y-3">
-              {questions.map((q) => {
+              {(reviewOnly ? reviewQueue(questions) : questions).map((q) => {
                 const isEditing = editingId === q.id;
 
                 return (
@@ -625,6 +644,13 @@ export default function QuestionPanelPage() {
                           </select>
                         </label>
                       </div>
+                    )}
+
+                    {!isEditing && (
+                      <WrongExplanations
+                        question={q}
+                        onUpdated={(updated) => setQuestions((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))}
+                      />
                     )}
 
                     {/* Edit form */}

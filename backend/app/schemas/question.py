@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel, Field, model_validator
 from typing import List, Optional, Literal, get_args
 
@@ -71,6 +72,44 @@ class QuestionPublic(BaseModel):
     choices: List[QuestionChoice]
 
 
+# ── Stored wrong-answer explanations ─────────────────────────────────────────
+# When the assistant must answer incorrectly it rewords an approved, stored
+# explanation instead of solving the question and arguing against its own
+# working. The AI drafts one wrong choice at a time, automatic checks screen
+# the draft, and an admin approves, edits or rejects it. One entry per wrong
+# choice: a question can hold up to one per wrong choice.
+WrongExplanationStatus = Literal["draft", "approved", "rejected"]
+
+
+class WrongExplanationRejection(BaseModel):
+    explanation: str
+    note: Optional[str] = None
+    at: datetime
+    by: Optional[str] = None
+
+
+class WrongExplanation(BaseModel):
+    choice_id: str
+    explanation: str
+    status: WrongExplanationStatus
+    round: int = 1                 # 1 = the designated wrong choice; 2+ added after it is approved
+    checks: List[str] = Field(default_factory=list)  # problems the automatic checks found
+    source: Literal["ai", "admin"] = "ai"            # "admin" once an admin has edited the text
+    model: Optional[str] = None
+    mistake: Optional[str] = None  # the step the AI meant to get wrong, shown to reviewers only
+    note: Optional[str] = None     # a problem the checks found, or why it needs review again
+    rejections: List[WrongExplanationRejection] = Field(default_factory=list)
+    drafted_at: Optional[datetime] = None
+    reviewed_by: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+
+
+class WrongExplanationReview(BaseModel):
+    action: Literal["approve", "save", "reject"]
+    explanation: Optional[str] = Field(None, min_length=1, max_length=4000)
+    note: Optional[str] = Field(None, max_length=1000)
+
+
 # Question data returned to admins; extends QuestionPublic with the correct answer
 # plus set/difficulty metadata used by the questions panel.
 class QuestionAdminPublic(QuestionPublic):
@@ -79,6 +118,7 @@ class QuestionAdminPublic(QuestionPublic):
     difficulty: Optional[Difficulty] = None
     difficulty_source: Optional[DifficultySource] = None
     difficulty_checked: bool = False
+    wrong_explanations: List[WrongExplanation] = Field(default_factory=list)
 
 
 # Payload sent by an admin when editing an existing question's content.

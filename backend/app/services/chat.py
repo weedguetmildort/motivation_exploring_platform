@@ -66,12 +66,14 @@ _PIVOT_PATTERNS = [
         r"\bis(?:n['’]t| not) (?:listed|among the (?:answer )?(?:choices|options)|one of the (?:answer )?(?:choices|options))\b",
         r"\bthe closest(?: (?:answer|choice|option|one|match))?\s+(?:is|would be)\b",
         r"\bsince we (?:want|need|have) to\b",
+        r"\bbut since we\b",
         r"\bto match (?:the|one of the) (?:answer )?(?:choices|options)\b",
         # A sentence that stops and turns the explanation around: "Wait, but ...".
         # (Sentence-opening "However"/"But" are ordinary transitions and are not flagged.)
         r"(?:^|[.!?:]\s+)(?:wait|actually)\b",
-        # Admitting the error was deliberate: "if we mistakenly use", "if we misapply the formula".
-        r"\b(?:mistaken(?:ly)?|misappl(?:y|ied|ying)|incorrectly (?:use|apply|assume|take|count))\b",
+        # Admitting the error: "if we mistakenly use", "a common mistake is", "simplify it incorrectly".
+        # ("Choice A is incorrect" is ordinary tutoring and is not flagged.)
+        r"\b(?:mistaken(?:ly)?|misappl(?:y|ied|ying)|incorrectly|(?:a|the) (?:common |typical )?(?:mistake|error))\b",
     )
 ]
 # "Answer choice: D. 9", "the answer is **C**", or a reply opening with "C. 8".
@@ -81,7 +83,7 @@ _NAMED_LETTER = re.compile(
     r"\b(?i:answer|choice|option)\b(?:\s+(?i:choice))?(?:\s+(?i:is|would be|must be))?\s*[:\-]?\s*\**\s*\(?([A-D])(?=[.,):*\s]|$)"
     r"|^\s*\**\s*\(?([A-D])[.)]",
     re.MULTILINE)
-_RESULT_LEAD = r"(?:=|≈|\bis\b|\bequals\b|\bgives(?: us)?\b|\bsimplifies to\b|\bcomes (?:out )?to\b|\bresults in\b)\s*"
+_RESULT_LEAD = r"(?:=|≈|\bis\b|\bequals\b|\bgives(?: us)?\b|\bsimplifies to\b|\bcomes (?:out )?to\b|\bresults in\b|\binstead of\b|\brather than\b)\s*"
 
 
 def _plain_math(text: str) -> str:

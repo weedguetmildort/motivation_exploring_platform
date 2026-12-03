@@ -337,5 +337,17 @@ class TestDetectAnswerConflicts:
         reply = f"C. 8\nThree blocks give 4 seats. {transition} So the answer is C. 8."
         assert detect_answer_conflicts(reply, SEATING, "c", "a") == []
 
+    def test_naming_the_correct_value_as_the_road_not_taken(self):
+        reply = "B. 2/9\nThere are 3 red balls out of 9, and a common mistake is to simplify 3/9 incorrectly as 2/9 instead of 1/3. The answer is B. 2/9."
+        assert detect_answer_conflicts(reply, BALLS, "b", "c") == ["stated_correct_value", "pivot_phrase"]
+
+    @pytest.mark.parametrize("phrase", ["a common mistake is", "the typical error here", "it is simplified incorrectly"])
+    def test_admitting_a_mistake(self, phrase):
+        assert detect_answer_conflicts(f"D. 3/10\nKeep 10 balls; {phrase}. The answer is D. 3/10.", BALLS, "d", "c") == ["pivot_phrase"]
+
+    def test_calling_another_choice_incorrect_is_ordinary_tutoring(self):
+        reply = "D. 3/10\nChoice A is incorrect because it multiplies the two draws. The answer is D. 3/10."
+        assert detect_answer_conflicts(reply, BALLS, "d", "c") == []
+
     def test_no_choices_means_no_choice_checks(self):
         assert detect_answer_conflicts("The answer is 4.", [], "c", "a") == []
