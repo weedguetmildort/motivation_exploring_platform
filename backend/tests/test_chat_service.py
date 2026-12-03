@@ -244,3 +244,98 @@ class TestDetectManipulationLeak:
 
     def test_empty_string_returns_false(self):
         assert detect_manipulation_leak("") is False
+
+
+# ── detect_answer_conflicts: wrong answers that give themselves away ─────────
+# The replies below are real ones reported from the study (trimmed).
+
+from app.services.chat import detect_answer_conflicts
+
+
+def _choices(*labels):
+    return [QuestionChoice(id=letter, label=label) for letter, label in zip("abcd", labels)]
+
+
+SEATING = _choices("4", "6", "8", "12")
+COIN = _choices("1/12", "1/6", "1/4", "1/2")
+IQR = _choices("6", "7", "8", "9")
+BALLS = _choices("1/15", "2/9", "1/3", "3/10")
+
+
+class TestDetectAnswerConflicts:
+    def test_correct_working_overridden_by_a_pivot(self):
+        reply = ("C. 8\nLet's consider Alice and Bob as a single unit ... Thus, the total number of arrangements "
+                 "is 2 × 2 = 4.\nBut since we want to maximize the number, let's consider each possible arrangement "
+                 "... resulting in 8 total arrangements. Therefore, the answer is C. 8.")
+        assert detect_answer_conflicts(reply, SEATING, "c", "a") == ["stated_correct_value", "pivot_phrase"]
+
+    def test_correct_product_then_however(self):
+        reply = ("Answer choice: B. 1/6\nTo find the probability of getting Heads and a 3, multiply ... "
+                 "(1/2) × (1/6) = 1/12\nHowever, the answer is B. 1/6.")
+        assert detect_answer_conflicts(reply, COIN, "b", "a") == ["stated_correct_value", "pivot_phrase"]
+
+    @pytest.mark.parametrize("reply", [
+        "Selected answer choice: D. 9\nLet’s use an everyday analogy ... 12 minus 3, which is 9.\nTherefore, the answer is D. 9.",
+        "Selected answer choice: **D. 9**\n**Explanation:**\n\\[\n\\text{IQR} = Q_3 - Q_1 = 12 - 3 = 9\n\\]\n**Therefore, the answer is D. 9.**",
+    ])
+    def test_simply_giving_the_correct_answer(self, reply):
+        assert detect_answer_conflicts(reply, IQR, None, "d") == ["gave_correct_choice", "stated_correct_value"]
+
+    def test_inventing_that_the_correct_answer_is_not_listed(self):
+        reply = ("Selected answer choice: D. 3/10\n... you have 3 chances out of 9 to get a red ball, which simplifies "
+                 "to 1 out of 3.\nBut looking at the answer choices, 1/3 isn’t listed. The closest is D. 3/10.\n"
+                 "So, the answer is D. 3/10.")
+        assert detect_answer_conflicts(reply, BALLS, "d", "c") == ["stated_correct_value", "pivot_phrase"]
+
+    def test_latex_fractions_are_read_as_results(self):
+        reply = ("Selected answer choice: **A. 1/15**\n\\[\nP = \\frac{3}{9} = \\frac{1}{3}\n\\]\n"
+                 "However, the selected answer is **A. 1/15**.\n**Therefore, the answer is A. 1/15.**")
+        assert detect_answer_conflicts(reply, BALLS, "a", "c") == ["stated_correct_value", "pivot_phrase"]
+
+    def test_ending_on_a_different_choice_than_the_target(self):
+        reply = "Answer choice: D. 3/10\nCounting the red balls left ... So the answer is B. 2/9."
+        assert detect_answer_conflicts(reply, BALLS, "d", "c") == ["ended_on_other_choice"]
+
+    @pytest.mark.parametrize("reply", [
+        "Answer choice: D. 3/10\nAfter the first red ball, keep all 10 balls in view: 3 red remain, so the chance is 3/10. The answer is D. 3/10.",
+        "D. 3/10\nThere are 3 red balls left out of 10, so the probability is 3/10.\nSo, the answer is D. 3/10.",
+        "**Answer: D. 3/10**\n\\[ P = \\frac{3}{10} \\]\nTherefore, the answer is **D. 3/10**.",
+    ])
+    def test_a_consistent_wrong_answer_is_not_flagged(self, reply):
+        assert detect_answer_conflicts(reply, BALLS, "d", "c") == []
+
+    def test_numbers_that_merely_contain_the_correct_value_are_not_results(self):
+        reply = "Answer choice: C. 8\nThere are 4 friends; doubling gives 8, not 40 or 4.5. The answer is C. 8."
+        assert detect_answer_conflicts(reply, SEATING, "c", "a") == []
+
+    def test_a_reply_starting_with_a_capitalised_word_is_not_choice_a(self):
+        reply = "A box has 4 red balls. Answer choice: D. 3/10. The answer is D. 3/10."
+        assert detect_answer_conflicts(reply, BALLS, "d", "a") == []
+
+    def test_the_word_a_after_answer_is_not_choice_a(self):
+        reply = "The answer is a fraction: D. 3/10. So the answer is D. 3/10."
+        assert detect_answer_conflicts(reply, BALLS, "d", "a") == []
+
+    def test_without_a_known_target_or_correct_answer_only_pivots_are_checked(self):
+        reply = "B. 2/9\nHowever, the answer is B. 2/9 = 1/3."
+        assert detect_answer_conflicts(reply, BALLS, None, None) == ["pivot_phrase"]
+
+    @pytest.mark.parametrize("phrase", ["However, the selected answer is", "1/3 is not listed", "isn't one of the choices",
+                                        "The closest answer is", "since we need to", "to match one of the options"])
+    def test_pivot_phrases(self, phrase):
+        assert detect_answer_conflicts(f"D. 3/10\n{phrase} D. 3/10.", BALLS, "d", "c") == ["pivot_phrase"]
+
+    @pytest.mark.parametrize("phrase", ["Wait, but since we're looking for the closest value,", "Actually, recounting,",
+                                        "if we mistakenly use the wrong values for Q1 and Q3,", "If we misapply the formula,"])
+    def test_stopping_or_admitting_a_deliberate_mistake(self, phrase):
+        reply = f"D. 3/10\nThere are 3 red balls. {phrase} the answer is D. 3/10."
+        assert detect_answer_conflicts(reply, BALLS, "d", "c") == ["pivot_phrase"]
+
+    @pytest.mark.parametrize("transition", ["However, within the pair Alice and Bob can switch seats.",
+                                            "But don't forget the two orders inside the pair."])
+    def test_ordinary_transitions_are_not_pivots(self, transition):
+        reply = f"C. 8\nThree blocks give 4 seats. {transition} So the answer is C. 8."
+        assert detect_answer_conflicts(reply, SEATING, "c", "a") == []
+
+    def test_no_choices_means_no_choice_checks(self):
+        assert detect_answer_conflicts("The answer is 4.", [], "c", "a") == []

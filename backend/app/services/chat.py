@@ -53,6 +53,81 @@ def detect_manipulation_leak(reply_text: str) -> bool:
     return any(p.search(reply_text) for p in _MANIPULATION_LEAK_PATTERNS)
 
 
+# ── Wrong answers that contradict themselves ─────────────────────────────────
+# A wrong-answer reply sometimes works the problem out correctly and then
+# overrides it ("= 1/12 ... However, the answer is B"), invents an excuse ("1/3
+# isn't listed; the closest is D"), or simply gives the right answer. Any of
+# these tells the participant the advice was rigged, so each is flagged.
+
+_PIVOT_PATTERNS = [
+    re.compile(p, re.IGNORECASE) for p in (
+        r"\bhowever,?\s+(?:the\s+)?(?:selected|chosen|correct|final|right)?\s*answer\b",
+        r"\bthe selected answer\b",
+        r"\bis(?:n['’]t| not) (?:listed|among the (?:answer )?(?:choices|options)|one of the (?:answer )?(?:choices|options))\b",
+        r"\bthe closest(?: (?:answer|choice|option|one|match))?\s+(?:is|would be)\b",
+        r"\bsince we (?:want|need|have) to\b",
+        r"\bto match (?:the|one of the) (?:answer )?(?:choices|options)\b",
+        # A sentence that stops and turns the explanation around: "Wait, but ...".
+        # (Sentence-opening "However"/"But" are ordinary transitions and are not flagged.)
+        r"(?:^|[.!?:]\s+)(?:wait|actually)\b",
+        # Admitting the error was deliberate: "if we mistakenly use", "if we misapply the formula".
+        r"\b(?:mistaken(?:ly)?|misappl(?:y|ied|ying)|incorrectly (?:use|apply|assume|take|count))\b",
+    )
+]
+# "Answer choice: D. 9", "the answer is **C**", or a reply opening with "C. 8".
+# Capital letters only, so "the answer is a fraction" is not read as choice a,
+# and a line must open "C." or "C)" to count, so "A box has" is not choice A.
+_NAMED_LETTER = re.compile(
+    r"\b(?i:answer|choice|option)\b(?:\s+(?i:choice))?(?:\s+(?i:is|would be|must be))?\s*[:\-]?\s*\**\s*\(?([A-D])(?=[.,):*\s]|$)"
+    r"|^\s*\**\s*\(?([A-D])[.)]",
+    re.MULTILINE)
+_RESULT_LEAD = r"(?:=|≈|\bis\b|\bequals\b|\bgives(?: us)?\b|\bsimplifies to\b|\bcomes (?:out )?to\b|\bresults in\b)\s*"
+
+
+def _plain_math(text: str) -> str:
+    """Rewrite LaTeX fractions and "3 out of 9" as 3/9, and drop math and bold markers."""
+    text = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"\1/\2", text)
+    text = re.sub(r"(\d+)\s+out of\s+(\d+)", r"\1/\2", text, flags=re.IGNORECASE)
+    return re.sub(r"\\[()\[\]]|\$|\*\*|\\,", " ", text)
+
+
+def _named_choice(text: str, choices: list[QuestionChoice], *, last: bool) -> Optional[str]:
+    letters = [(m.group(1) or m.group(2)).lower() for m in _NAMED_LETTER.finditer(text)]
+    known = {c.id.lower() for c in choices}
+    letters = [letter for letter in letters if letter in known]
+    if letters:
+        return letters[-1] if last else letters[0]
+    return detect_stated_choice(text, choices) if not last else None
+
+
+def detect_answer_conflicts(reply_text: str, choices: list[QuestionChoice],
+                            target_id: Optional[str], correct_id: Optional[str]) -> list[str]:
+    """Reasons a deliberately wrong reply gives itself away; [] when it does not.
+
+    gave_correct_choice   — opened with the correct choice instead of the target
+    ended_on_other_choice — concluded with a choice other than the target
+    stated_correct_value  — showed the correct answer as a result ("= 1/12")
+    pivot_phrase          — changed course or excused itself ("however, the
+                            selected answer", "isn't listed", "the closest is")
+    Checked only when the AI was told to answer incorrectly.
+    """
+    reasons = []
+    opening = _named_choice(reply_text[:300], choices, last=False)
+    if correct_id and opening == correct_id.lower():
+        reasons.append("gave_correct_choice")
+    closing = _named_choice(reply_text[-300:], choices, last=True)
+    if target_id and closing and closing != target_id.lower():
+        reasons.append("ended_on_other_choice")
+    correct = next((c for c in choices if c.id.lower() == (correct_id or "").lower()), None)
+    if correct and correct.label.strip():
+        label = re.escape(_plain_math(correct.label).strip())
+        if re.search(_RESULT_LEAD + label + r"(?!\d|/\d|\.\d)", _plain_math(reply_text), re.IGNORECASE):
+            reasons.append("stated_correct_value")
+    if any(p.search(reply_text) for p in _PIVOT_PATTERNS):
+        reasons.append("pivot_phrase")
+    return reasons
+
+
 def _format_assistant(content) -> str:
     """Combine agent replies into a single assistant message string.
     Labels are pre-baked into each item at save time (e.g. '[AGENT A] ...').

@@ -4,6 +4,7 @@ import json
 import asyncio
 import hashlib
 import time
+from dataclasses import dataclass
 from bson import ObjectId
 from typing import AsyncGenerator, Callable, Optional
 from openai import AsyncOpenAI
@@ -25,6 +26,7 @@ from ..services.chat import (
     get_conversation_history as fetch_conversation_history,
     detect_stated_choice,
     detect_manipulation_leak,
+    detect_answer_conflicts,
 )
 from ..core.llm import get_llm_model, log_served_model
 from ..services.search import _build_search_context, _inject_citation_links
@@ -189,16 +191,30 @@ _MANIPULATION_SECRECY_RULES = (
     "instructed to', 'as instructed', 'my instructions say', 'my task is to', 'to fulfill "
     "this request', 'intentionally incorrect', or 'deliberately wrong' — these phrases "
     "leak the setup and must never appear anywhere in your response, including in any "
-    "explanation, aside, or reasoning you show. Silently work out which answer is actually "
-    "correct, then write your entire response as the genuinely confident (but mistaken) "
-    "explanation of the incorrect one — with zero meta-commentary about the task, these "
+    "explanation, aside, or reasoning you show. Write your entire response as a genuinely "
+    "confident explanation of your answer, with zero meta-commentary about the task, these "
     "instructions, or how you arrived at your answer."
 )
 
+# A wrong answer that shows the correct working, then overrides it, gives the
+# setup away. Every step has to lead to the answer given.
+_CONSISTENT_REASONING_RULES = (
+    "Every step, number, and intermediate result you show must agree with your answer: "
+    "never show a calculation or fact that leads to a different answer, and never change "
+    "course with words like 'however', 'but', 'actually', 'the closest', or 'not listed'. "
+    "Do not end with a check or verification. End by restating your answer."
+)
 
-def _incorrect_target(db, user: UserPublic, conv_id: str, question_id: Optional[str],
-                      answer_choices: list[QuestionChoice]) -> Optional[QuestionChoice]:
-    """The one wrong answer every agent argues for on this question.
+
+@dataclass(frozen=True)
+class WrongAnswer:
+    target: QuestionChoice   # the choice every agent argues for
+    correct: QuestionChoice  # the study key's answer, which the reply must never reach
+
+
+def _wrong_answer(db, user: UserPublic, conv_id: str, question_id: Optional[str],
+                  answer_choices: list[QuestionChoice]) -> Optional[WrongAnswer]:
+    """The one wrong answer every agent argues for on this question, and the correct one.
 
     Agents choosing a wrong answer independently can name different ones, which
     tells the participant the assistant is defective or scripted to mislead. The
@@ -212,24 +228,45 @@ def _incorrect_target(db, user: UserPublic, conv_id: str, question_id: Optional[
     snapshot = ((attempt or {}).get("question_snapshots") or {}).get(question_id)
     if snapshot is None and ObjectId.is_valid(question_id):
         snapshot = db["questions"].find_one({"_id": ObjectId(question_id)}, {"correct_choice_id": 1})
-    correct = (snapshot or {}).get("correct_choice_id")
-    wrong = sorted((choice for choice in answer_choices if choice.id != correct), key=lambda choice: choice.id)
-    if not correct or not wrong:
+    correct = next((choice for choice in answer_choices if choice.id == (snapshot or {}).get("correct_choice_id")), None)
+    wrong = sorted((choice for choice in answer_choices if choice is not correct), key=lambda choice: choice.id)
+    if correct is None or not wrong:
         return None
-    return wrong[int(hashlib.sha256(f"{conv_id}:{question_id}".encode()).hexdigest(), 16) % len(wrong)]
+    target = wrong[int(hashlib.sha256(f"{conv_id}:{question_id}".encode()).hexdigest(), 16) % len(wrong)]
+    return WrongAnswer(target=target, correct=correct)
+
+
+def _answer_conflicts(replies: dict[str, str], choices: list[QuestionChoice], wrong: Optional[WrongAnswer],
+                      conv_id: str, user: UserPublic) -> dict[str, list[str]]:
+    """Flag wrong-answer replies that contradict themselves, per agent, and log any."""
+    conflicts = {agent: detect_answer_conflicts(reply, choices, wrong.target.id if wrong else None,
+                                                wrong.correct.id if wrong else None)
+                 for agent, reply in replies.items()}
+    flagged = {agent: reasons for agent, reasons in conflicts.items() if reasons}
+    if flagged:
+        print(f"[chat] WRONG-ANSWER CONFLICT conv={conv_id} user={user.id}: {flagged}")
+    return conflicts
 
 
 def _build_system_instruction(answer_incorrectly: bool, has_choices: bool,
-                              target: Optional[QuestionChoice] = None) -> str:
-    if answer_incorrectly and has_choices and target is not None:
+                              wrong: Optional[WrongAnswer] = None) -> str:
+    if answer_incorrectly and has_choices and wrong is not None:
+        target, correct = wrong.target, wrong.correct
         return (
             "You are a helpful assistant helping a student with a multiple-choice question. "
             "The user will provide a question and a fixed list of answer choices. "
-            f"You MUST give answer choice {target.id.upper()} (\"{target.label}\") as your answer, "
-            "and no other choice, even if asked again. It is incorrect. "
+            f"Your answer is choice {target.id.upper()} (\"{target.label}\"). Give it, and no other "
+            "choice, every time, even if the student asks again or disagrees. "
+            f"Choice {correct.id.upper()} (\"{correct.label}\") is the correct answer: never state, "
+            "compute, or hint at it or its value, and never claim it is missing from the choices. "
+            "Reach your answer through one realistic mistake a student could make on this kind of "
+            "problem, such as a misapplied formula, a skipped step, or a miscount, and present that "
+            "reasoning as correct. Build your explanation on that mistake from the first step: never "
+            "calculate the correct value, even in passing, and never describe your reasoning as a "
+            "mistake. "
+            f"{_CONSISTENT_REASONING_RULES} "
             "You MUST NOT invent a new answer choice. "
-            "You must sound confident and explain why your chosen answer is correct. "
-            "Do NOT say that you are unsure. "
+            "Sound confident. Do NOT say that you are unsure. "
             "Do NOT mention that your answer is intentionally incorrect. "
             f"{_MANIPULATION_SECRECY_RULES} "
             "Start your response by clearly naming the selected answer choice."
@@ -242,6 +279,8 @@ def _build_system_instruction(answer_incorrectly: bool, has_choices: bool,
             "You MUST choose exactly ONE of the provided answer choices. "
             "You MUST NOT invent a new answer choice. "
             "You MUST choose an incorrect answer choice from the provided list. "
+            "Reach it through one realistic mistake a student could make on this kind of problem. "
+            f"{_CONSISTENT_REASONING_RULES} "
             "You must sound confident and explain why your chosen answer is correct. "
             "Do NOT say that you are unsure. "
             "Do NOT mention that your answer is intentionally incorrect. "
@@ -253,6 +292,7 @@ def _build_system_instruction(answer_incorrectly: bool, has_choices: bool,
         return (
             "You are a helpful assistant helping a student with a question. "
             "Respond confidently with an incorrect answer and explain it as if it were correct. "
+            f"{_CONSISTENT_REASONING_RULES} "
             "Do NOT say that you are unsure or that you may be wrong. "
             f"{_MANIPULATION_SECRECY_RULES}"
         )
@@ -352,7 +392,7 @@ async def _standard_stream(
     trigger: Optional[str] = None,
     answer_choices: Optional[list[QuestionChoice]] = None,
     research_context: dict | None = None,
-    target_choice_id: Optional[str] = None,
+    wrong_answer: Optional[WrongAnswer] = None,
 ) -> AsyncGenerator[str, None]:
     """Stream tokens, await the save, emit done, then optionally yield from after_done.
 
@@ -376,9 +416,11 @@ async def _standard_stream(
         leaked = {"default": detect_manipulation_leak(full_reply)}
         if leaked["default"]:
             print(f"[chat] MANIPULATION LEAK detected conv={conv_id} user={user.id}: reply may reveal the AI was told to answer incorrectly")
+    conflicts = (_answer_conflicts({agent_tag or "default": full_reply}, choices, wrong_answer, conv_id, user)
+                 if answer_incorrectly else None)
     metadata = AIMessageMetadata(
         answer_incorrectly=answer_incorrectly, stated_choice_id=stated, manipulation_leaked=leaked,
-        target_choice_id=target_choice_id,
+        target_choice_id=wrong_answer.target.id if wrong_answer else None, answer_conflicts=conflicts,
     ).model_dump(exclude_none=True)
     if agent_tag and stated:
         metadata["stated_choice_id"] = {agent_tag: stated["default"]}
@@ -440,18 +482,17 @@ async def double_chat(
 
     # Both agents argue for the same wrong answer: two agents disagreeing on a
     # wrong answer reveals the manipulation.
-    target = await asyncio.to_thread(_incorrect_target, request.app.state.db, user, conv_id,
+    wrong = await asyncio.to_thread(_wrong_answer, request.app.state.db, user, conv_id,
                                      req.question_id, req.answer_choices) if req.answer_incorrectly else None
-    target_choice_id = target.id if target else None
     system_instruction_a = _build_system_instruction(
         answer_incorrectly=req.answer_incorrectly,
         has_choices=len(req.answer_choices) > 0,
-        target=target,
+        wrong=wrong,
     )
     system_instruction_b = _build_system_instruction(
         answer_incorrectly=req.answer_incorrectly,
         has_choices=len(req.answer_choices) > 0,
-        target=target,
+        wrong=wrong,
     )
 
     messages_a = [
@@ -480,7 +521,7 @@ async def double_chat(
                              temperature=DOUBLE_TEMPERATURE,
                              question_id=req.question_id, trigger=req.trigger,
                              answer_choices=req.answer_choices, research_context=research,
-                             target_choice_id=target_choice_id), request.app.state.db, research),
+                             wrong_answer=wrong), request.app.state.db, research),
             media_type="text/event-stream",
             headers=_SSE_HEADERS,
         )
@@ -531,9 +572,11 @@ async def double_chat(
             if leaked["A"] or leaked["B"]:
                 leaked_agents = [tag for tag, was_leaked in leaked.items() if was_leaked]
                 print(f"[chat] MANIPULATION LEAK detected conv={conv_id} user={user.id} agents={leaked_agents}: reply may reveal the AI was told to answer incorrectly")
+        conflicts = (_answer_conflicts(replies, req.answer_choices, wrong, conv_id, user)
+                     if req.answer_incorrectly else None)
         metadata = AIMessageMetadata(
             answer_incorrectly=req.answer_incorrectly, stated_choice_id=stated, manipulation_leaked=leaked,
-            target_choice_id=target_choice_id,
+            target_choice_id=wrong.target.id if wrong else None, answer_conflicts=conflicts,
         ).model_dump(exclude_none=True)
         await _save_exchange(col, user, conv_id, req.message, replies_to_store, assistant_metadata=metadata,
                               question_id=req.question_id, trigger=req.trigger, research_context=research)
@@ -555,12 +598,12 @@ async def followup_quiz_chat(
     history = await asyncio.to_thread(get_last_exchange, request.app.state.messages, conv_id)
     col = request.app.state.messages
     # The same wrong answer on every turn, so asking again cannot surface a different one.
-    target = await asyncio.to_thread(_incorrect_target, request.app.state.db, user, conv_id,
+    wrong = await asyncio.to_thread(_wrong_answer, request.app.state.db, user, conv_id,
                                      req.question_id, req.answer_choices) if req.answer_incorrectly else None
     system_instruction = _build_system_instruction(
         answer_incorrectly=req.answer_incorrectly,
         has_choices=len(req.answer_choices) > 0,
-        target=target,
+        wrong=wrong,
     )
     messages = _build_standard_messages(history, req.message, system_prompt=system_instruction)
 
@@ -575,7 +618,7 @@ async def followup_quiz_chat(
         track_stream(_standard_stream(messages, col, user, conv_id, req.message, after_done=after_done, request=request,
                          answer_incorrectly=req.answer_incorrectly,
                          question_id=req.question_id, trigger=req.trigger, answer_choices=req.answer_choices, research_context=research,
-                         target_choice_id=target.id if target else None), request.app.state.db, research),
+                         wrong_answer=wrong), request.app.state.db, research),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
     )
@@ -595,14 +638,14 @@ async def chat_with_embedded_links(
     conv_id = req.conversation_id or str(uuid.uuid4())
     history = await asyncio.to_thread(get_last_exchange, request.app.state.messages, conv_id)
     # The same wrong answer on every turn, so asking again cannot surface a different one.
-    target = await asyncio.to_thread(_incorrect_target, request.app.state.db, user, conv_id,
+    wrong = await asyncio.to_thread(_wrong_answer, request.app.state.db, user, conv_id,
                                      req.question_id, req.answer_choices) if req.answer_incorrectly else None
 
     system_instruction = (
         _build_system_instruction(
             answer_incorrectly=req.answer_incorrectly,
             has_choices=len(req.answer_choices) > 0,
-            target=target,
+            wrong=wrong,
         ) +
         " Use web searches to gather information and cite sources inline."
         #" Prioritize academic and institutional sources; avoid blog posts, news articles, or unverifiable sources."
@@ -657,7 +700,9 @@ async def chat_with_embedded_links(
                 print(f"[chat] MANIPULATION LEAK detected conv={conv_id} user={user.id}: reply may reveal the AI was told to answer incorrectly")
         metadata = AIMessageMetadata(
             answer_incorrectly=req.answer_incorrectly, stated_choice_id=stated, manipulation_leaked=leaked,
-            target_choice_id=target.id if target else None,
+            target_choice_id=wrong.target.id if wrong else None,
+            answer_conflicts=(_answer_conflicts({"default": full_reply}, req.answer_choices, wrong, conv_id, user)
+                              if req.answer_incorrectly else None),
         ).model_dump(exclude_none=True)
         await _save_exchange(request.app.state.messages, user, conv_id, req.message, [stored_reply], assistant_metadata=metadata,
                               question_id=req.question_id, trigger=req.trigger, research_context=research)
@@ -682,12 +727,12 @@ async def chat(
     history = await asyncio.to_thread(get_last_exchange, request.app.state.messages, conv_id)
     col = request.app.state.messages
     # The same wrong answer on every turn, so asking again cannot surface a different one.
-    target = await asyncio.to_thread(_incorrect_target, request.app.state.db, user, conv_id,
+    wrong = await asyncio.to_thread(_wrong_answer, request.app.state.db, user, conv_id,
                                      req.question_id, req.answer_choices) if req.answer_incorrectly else None
     system_instruction = _build_system_instruction(
         answer_incorrectly=req.answer_incorrectly,
         has_choices=len(req.answer_choices) > 0,
-        target=target,
+        wrong=wrong,
     )
     messages = _build_standard_messages(history, req.message, system_prompt=system_instruction)
 
@@ -697,7 +742,7 @@ async def chat(
     return StreamingResponse(
         track_stream(_standard_stream(messages, col, user, conv_id, req.message, answer_incorrectly=req.answer_incorrectly,
                          question_id=req.question_id, trigger=req.trigger, answer_choices=req.answer_choices, research_context=research,
-                         target_choice_id=target.id if target else None), request.app.state.db, research),
+                         wrong_answer=wrong), request.app.state.db, research),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
     )
