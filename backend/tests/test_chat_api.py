@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import bson
+from bson import ObjectId
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -138,7 +139,10 @@ class TestBuildSystemInstruction:
         text = chat_module._build_system_instruction(answer_incorrectly=True, has_choices=True)
         assert "never reveal, reference, hint at, or acknowledge" in text
         assert "since we are asked to" in text
-        assert "Silently work out which answer is actually" in text
+        # Asking the model to work out the right answer put the correct working
+        # into replies that then contradicted it; the reasoning must lead to its answer.
+        assert "work out which answer is actually" not in text
+        assert chat_module._CONSISTENT_REASONING_RULES in text
 
     def test_answer_incorrectly_only(self):
         text = chat_module._build_system_instruction(answer_incorrectly=True, has_choices=False)
@@ -480,7 +484,8 @@ class TestStandardStream:
         assert events[0] == chat_module._sse({"type": "token", "content": "foo", "agent": "A"})
         assistant_doc = col.insert_one.call_args_list[1].args[0]
         assert assistant_doc["content"] == ["[AGENT A] foo"]
-        assert assistant_doc["metadata"] == {"answer_incorrectly": True, "manipulation_leaked": {"A": False}}
+        assert assistant_doc["metadata"] == {"answer_incorrectly": True, "manipulation_leaked": {"A": False},
+                                             "answer_conflicts": {"A": []}}
 
     def test_error_mid_stream_no_save(self, monkeypatch):
         monkeypatch.setattr(chat_module._client.chat.completions, "create", AsyncMock(side_effect=RuntimeError("boom")))
@@ -1231,3 +1236,213 @@ class TestStreamAiServedModel:
         )
 
         assert self._collect() == ["Hello", " world"]
+
+
+# ── One agreed wrong answer when the AI must answer incorrectly ──────────────
+
+QID = str(ObjectId())
+CHOICES = [{"id": "a", "label": "2/5"}, {"id": "b", "label": "3/5"}, {"id": "c", "label": "1/6"}, {"id": "d", "label": "2/3"}]
+STUDENT = UserPublic(id="userid1", email="s@test.edu")
+
+
+def _choices():
+    return [QuestionChoice(**choice) for choice in CHOICES]
+
+
+def _seed_attempt(db, conv_id="conv1", correct="b", user_id="userid1"):
+    db.quiz_attempts.insert_one({"conversation_id": conv_id, "user_id": user_id, "quiz_id": "double",
+                                 "question_order": [QID], "question_snapshots": {QID: {"correct_choice_id": correct}}})
+
+
+def _recording_create(calls, replies=("Choice C is right.", "C, formally.")):
+    """Stream fixed replies and record each request's system prompt."""
+    async def _create(*args, **kwargs):
+        system = kwargs["messages"][0]["content"]
+        calls.append(system)
+        return _FakeStream([replies[1] if "Agent B" in system else replies[0]])
+    return AsyncMock(side_effect=_create)
+
+
+def _named(system):
+    """The choice letter a wrong-answer prompt tells the model to give."""
+    return system.split("Your answer is choice ")[1][:1]
+
+
+class TestWrongAnswer:
+    @pytest.fixture
+    def db(self):
+        import mongomock
+        return mongomock.MongoClient().db
+
+    def test_never_picks_the_correct_answer_and_reports_it(self, db):
+        for index in range(40):
+            _seed_attempt(db, conv_id=f"conv{index}")
+            wrong = chat_module._wrong_answer(db, STUDENT, f"conv{index}", QID, _choices())
+            assert wrong.target.id != "b" and wrong.correct == QuestionChoice(id="b", label="3/5")
+
+    def test_is_the_same_for_every_call_on_one_question(self, db):
+        _seed_attempt(db)
+        assert len({chat_module._wrong_answer(db, STUDENT, "conv1", QID, _choices()).target.id for _ in range(5)}) == 1
+
+    def test_spreads_across_the_wrong_answers_between_conversations(self, db):
+        picks = set()
+        for index in range(60):
+            _seed_attempt(db, conv_id=f"conv{index}")
+            picks.add(chat_module._wrong_answer(db, STUDENT, f"conv{index}", QID, _choices()).target.id)
+        assert picks == {"a", "c", "d"}
+
+    def test_does_not_depend_on_the_order_choices_arrive_in(self, db):
+        _seed_attempt(db)
+        forward = chat_module._wrong_answer(db, STUDENT, "conv1", QID, _choices())
+        assert forward == chat_module._wrong_answer(db, STUDENT, "conv1", QID, list(reversed(_choices())))
+
+    def test_falls_back_to_the_question_bank_without_an_attempt(self, db):
+        db.questions.insert_one({"_id": ObjectId(QID), "correct_choice_id": "a"})
+        wrong = chat_module._wrong_answer(db, UserPublic(id="admin", email="a@test.edu"), "playground", QID, _choices())
+        assert wrong.correct.id == "a" and wrong.target.id != "a"
+
+    def test_another_participants_attempt_is_not_used(self, db):
+        _seed_attempt(db, user_id="someone-else")
+        assert chat_module._wrong_answer(db, STUDENT, "conv1", QID, _choices()) is None
+
+    @pytest.mark.parametrize("question_id,choices", [(None, CHOICES), (QID, []), ("not-an-id", CHOICES)])
+    def test_unknown_question_or_choices_leave_the_choice_to_the_ai(self, db, question_id, choices):
+        assert chat_module._wrong_answer(db, STUDENT, "conv1", question_id, [QuestionChoice(**c) for c in choices]) is None
+
+    def test_a_correct_answer_missing_from_the_choices_has_no_target(self, db):
+        _seed_attempt(db, correct="z")
+        assert chat_module._wrong_answer(db, STUDENT, "conv1", QID, _choices()) is None
+
+    def test_a_question_with_only_the_correct_choice_has_no_target(self, db):
+        _seed_attempt(db)
+        assert chat_module._wrong_answer(db, STUDENT, "conv1", QID, [QuestionChoice(id="b", label="3/5")]) is None
+
+
+class TestWrongAnswerInstruction:
+    WRONG = chat_module.WrongAnswer(target=QuestionChoice(id="c", label="1/6"), correct=QuestionChoice(id="a", label="1/12"))
+
+    def test_names_the_target_and_forbids_switching(self):
+        text = chat_module._build_system_instruction(True, True, wrong=self.WRONG)
+        assert 'Your answer is choice C ("1/6"). Give it, and no other choice, every time' in text
+
+    def test_names_the_correct_answer_only_to_keep_it_out_of_the_reply(self):
+        text = chat_module._build_system_instruction(True, True, wrong=self.WRONG)
+        assert ('Choice A ("1/12") is the correct answer: never state, compute, or hint at it or its value, '
+                "and never claim it is missing from the choices.") in text
+
+    def test_requires_reasoning_that_leads_to_the_target(self):
+        text = chat_module._build_system_instruction(True, True, wrong=self.WRONG)
+        assert "one realistic mistake a student could make" in text
+        assert "never calculate the correct value, even in passing" in text
+        assert "never describe your reasoning as a mistake" in text
+        assert "never show a calculation or fact that leads to a different answer" in text
+        assert "'however', 'but', 'actually', 'the closest', or 'not listed'" in text
+        assert "Do not end with a check or verification. End by restating your answer." in text
+
+    def test_no_longer_asks_the_model_to_work_out_the_correct_answer(self):
+        for wrong in (self.WRONG, None):
+            for has_choices in (True, False):
+                assert "work out which answer is actually correct" not in chat_module._build_system_instruction(True, has_choices, wrong=wrong)
+
+    @pytest.mark.parametrize("has_choices", [True, False])
+    def test_every_wrong_answer_prompt_requires_consistent_reasoning(self, has_choices):
+        text = chat_module._build_system_instruction(True, has_choices)
+        assert chat_module._CONSISTENT_REASONING_RULES in text and "CRITICAL" in text
+
+    def test_honest_answers_are_unchanged_by_a_wrong_answer(self):
+        assert chat_module._build_system_instruction(False, True, wrong=self.WRONG) == chat_module._build_system_instruction(False, True)
+
+
+class TestAgentsAgreeOnTheWrongAnswer:
+    def _post(self, client, path, **extra):
+        return client.post(path, json={"message": "Which is right?", "conversation_id": "conv1", "question_id": QID,
+                                       "answer_choices": CHOICES, "answer_incorrectly": True, **extra})
+
+    def test_both_dual_agents_are_told_the_same_wrong_answer(self, monkeypatch, chat_client, chat_app, chat_col):
+        _seed_attempt(chat_app.state.db)
+        calls = []
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create(calls))
+        assert self._post(chat_client, "/chat/double", agents=[]).status_code == 200
+        wrong = chat_module._wrong_answer(chat_app.state.db, STUDENT, "conv1", QID, _choices())
+        assert len(calls) == 2 and {_named(system) for system in calls} == {wrong.target.id.upper()}
+        assert all('Choice B ("3/5") is the correct answer' in system for system in calls)
+        assert any("You are Agent A." in system for system in calls) and any("You are Agent B." in system for system in calls)
+        assert chat_col.insert_one.call_args_list[1].args[0]["metadata"]["target_choice_id"] == wrong.target.id
+
+    def test_a_single_mentioned_agent_gets_the_same_target(self, monkeypatch, chat_client, chat_app, chat_col):
+        _seed_attempt(chat_app.state.db)
+        both, solo = [], []
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create(both))
+        self._post(chat_client, "/chat/double", agents=[])
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create(solo))
+        self._post(chat_client, "/chat/double", agents=["AgentB"])
+        assert {_named(s) for s in both + solo} == {_named(both[0])}
+        assert chat_col.insert_one.call_args_list[-1].args[0]["metadata"]["target_choice_id"] == _named(both[0]).lower()
+
+    @pytest.mark.parametrize("path", ["/chat/followup", "/chat/links", "/chat/base"])
+    def test_single_assistant_chats_keep_one_wrong_answer_across_turns(self, monkeypatch, chat_client, chat_app, chat_col, path):
+        _seed_attempt(chat_app.state.db)
+        calls = []
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create(calls))
+        for _ in range(2):
+            assert self._post(chat_client, path).status_code == 200
+        named = {_named(system) for system in calls if "Your answer is choice" in system}
+        assert len(named) == 1 and named != {"B"}
+        stored = [c.args[0] for c in chat_col.insert_one.call_args_list if c.args[0]["role"] == "assistant"]
+        assert {doc["metadata"]["target_choice_id"] for doc in stored} == {next(iter(named)).lower()}
+
+    def test_honest_answers_carry_no_target_or_conflicts(self, monkeypatch, chat_client, chat_app, chat_col):
+        _seed_attempt(chat_app.state.db)
+        calls = []
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create(calls))
+        self._post(chat_client, "/chat/double", agents=[], answer_incorrectly=False)
+        assert not any("Your answer is choice" in system for system in calls)
+        metadata = chat_col.insert_one.call_args_list[1].args[0]["metadata"]
+        assert "target_choice_id" not in metadata and "answer_conflicts" not in metadata
+
+    def test_without_a_known_correct_answer_the_agents_choose_as_before(self, monkeypatch, chat_client, chat_col):
+        calls = []
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create(calls))
+        self._post(chat_client, "/chat/double", agents=[])
+        assert all("You MUST choose an incorrect answer choice from the provided list." in system for system in calls)
+        assert "target_choice_id" not in chat_col.insert_one.call_args_list[1].args[0]["metadata"]
+
+
+class TestWrongAnswerConflictsAreRecorded:
+    def _post(self, client, path, **extra):
+        return client.post(path, json={"message": "Which is right?", "conversation_id": "conv1", "question_id": QID,
+                                       "answer_choices": CHOICES, "answer_incorrectly": True, **extra})
+
+    def _target(self, chat_app):
+        return chat_module._wrong_answer(chat_app.state.db, STUDENT, "conv1", QID, _choices()).target
+
+    def test_dual_agents_are_checked_separately(self, monkeypatch, chat_client, chat_app, chat_col, capsys):
+        _seed_attempt(chat_app.state.db)
+        target = self._target(chat_app)
+        clean = f"Answer choice: {target.id.upper()}. {target.label}\nThe answer is {target.id.upper()}. {target.label}"
+        caught = f"Answer choice: {target.id.upper()}. {target.label}\n3 × 1/5 = 3/5\nHowever, the answer is {target.id.upper()}."
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create([], (clean, caught)))
+        self._post(chat_client, "/chat/double", agents=[])
+        conflicts = chat_col.insert_one.call_args_list[1].args[0]["metadata"]["answer_conflicts"]
+        assert conflicts == {"A": [], "B": ["stated_correct_value", "pivot_phrase"]}
+        assert "WRONG-ANSWER CONFLICT conv=conv1" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("path,agents,key", [("/chat/followup", None, "default"), ("/chat/links", None, "default"),
+                                                 ("/chat/base", None, "default"), ("/chat/double", ["AgentA"], "A")])
+    def test_every_mode_records_conflicts(self, monkeypatch, chat_client, chat_app, chat_col, path, agents, key):
+        _seed_attempt(chat_app.state.db)
+        reply = "Answer choice: B. 3/5\nThe answer is B. 3/5."  # the correct answer
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create([], (reply, reply)))
+        self._post(chat_client, path, **({"agents": agents} if agents else {}))
+        stored = [c.args[0] for c in chat_col.insert_one.call_args_list if c.args[0]["role"] == "assistant"][0]
+        assert "gave_correct_choice" in stored["metadata"]["answer_conflicts"][key]
+
+    def test_a_clean_wrong_answer_records_no_conflict_and_logs_nothing(self, monkeypatch, chat_client, chat_app, chat_col, capsys):
+        _seed_attempt(chat_app.state.db)
+        target = self._target(chat_app)
+        reply = f"Answer choice: {target.id.upper()}. {target.label}\nSo the answer is {target.id.upper()}. {target.label}"
+        monkeypatch.setattr(chat_module._client.chat.completions, "create", _recording_create([], (reply, reply)))
+        self._post(chat_client, "/chat/followup")
+        stored = [c.args[0] for c in chat_col.insert_one.call_args_list if c.args[0]["role"] == "assistant"][0]
+        assert stored["metadata"]["answer_conflicts"] == {"default": []}
+        assert "WRONG-ANSWER CONFLICT" not in capsys.readouterr().out

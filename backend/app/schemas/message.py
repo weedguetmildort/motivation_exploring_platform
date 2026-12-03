@@ -53,6 +53,22 @@ class AIMessageMetadata(BaseModel):
         default=None,
         description="Whether the AI was instructed to answer incorrectly"
     )
+    target_choice_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "The wrong answer choice every agent was told to give, so dual agents and "
+            "later turns agree. Absent when the AI chose for itself (correct answer unknown) "
+            "or was not told to answer incorrectly."
+        )
+    )
+    answer_conflicts: Optional[dict[str, list[str]]] = Field(
+        default=None,
+        description=(
+            "Maps an agent tag to the ways a deliberately wrong reply gave itself away: "
+            "gave_correct_choice, ended_on_other_choice, stated_correct_value, pivot_phrase. "
+            "An empty list means none were found. Only populated when answer_incorrectly is True."
+        )
+    )
     stated_choice_id: Optional[dict[str, Optional[str]]] = Field(
         default=None,
         description=(
